@@ -191,11 +191,32 @@ class ChallengeBot(commands.Bot):
             logger.info("Synced global commands")
         self.tree_synced = True
 
+    def _sync_guild_members(self) -> None:
+        gid = get_settings().discord_guild_id or _runtime().get("guild_id")
+        guild = self.get_guild(int(gid)) if gid else None
+        # Never interpret an incomplete cache or unavailable guild as departures.
+        if guild is not None and not guild.unavailable and guild.chunked:
+            att_svc.reconcile_guild_members({str(m.id) for m in guild.members})
+
+    def _is_challenge_guild(self, guild: discord.Guild) -> bool:
+        gid = get_settings().discord_guild_id or _runtime().get("guild_id")
+        return str(guild.id) == str(gid)
+
+    async def on_member_remove(self, member: discord.Member) -> None:
+        if self._is_challenge_guild(member.guild):
+            att_svc.set_guild_present(str(member.id), False)
+
+    async def on_member_join(self, member: discord.Member) -> None:
+        if self._is_challenge_guild(member.guild):
+            att_svc.set_guild_present(str(member.id), True)
+
     async def on_ready(self) -> None:
+        self._sync_guild_members()
         logger.info("Logged in as %s (%s)", self.user, self.user and self.user.id)
 
     @tasks.loop(seconds=60)
     async def expire_loop(self) -> None:
+        self._sync_guild_members()
         activated, expired = att_svc.tick_lifecycle()
         if activated:
             logger.info("Activated %s scheduled attempt(s)", len(activated))
@@ -232,6 +253,8 @@ class ChallengeBot(commands.Bot):
 
         # Scheduled → live: post a fresh START card (schedule card already went out earlier)
         for att in activated:
+            if not att_svc.guild_present(att["discord_id"]):
+                continue
             ends_ts = starts_ts = None
             try:
                 ends_ts = _ts(att["ends_at"])
@@ -276,6 +299,8 @@ class ChallengeBot(commands.Bot):
                 )
         # Window closed without a clear → FAILED/EXPIRED card (no congrats)
         for att in expired:
+            if not att_svc.guild_present(att["discord_id"]):
+                continue
             ends_ts = None
             try:
                 ends_ts = _ts(att.get("ends_at"))
@@ -309,6 +334,8 @@ class ChallengeBot(commands.Bot):
             _runtime(), prog_svc.count_tadoku_poll_targets(actives)
         )
         for att in actives:
+            if not att_svc.guild_present(att["discord_id"]):
+                continue
             try:
                 events, meta = await prog_svc.collect_status_events_for_attempt(
                     att, force=force, poll_minutes=poll_m
@@ -445,6 +472,8 @@ class ChallengeBot(commands.Bot):
         """Once when ≤1h left: private thread (else DM) with complete/update howto."""
         sent = 0
         for att in prog_svc.list_active_attempts():
+            if not att_svc.guild_present(att["discord_id"]):
+                continue
             aid = int(att["id"])
             meta = prog_svc.get_status_meta(aid)
             if not prog_svc.due_final_hour_dm(att, meta):
@@ -510,6 +539,7 @@ class ChallengeBot(commands.Bot):
     @expire_loop.before_loop
     async def before_expire(self) -> None:
         await self.wait_until_ready()
+        self._sync_guild_members()
 
     @tasks.loop(minutes=30)
     async def monthly_digest_loop(self) -> None:
@@ -523,6 +553,7 @@ class ChallengeBot(commands.Bot):
     @monthly_digest_loop.before_loop
     async def before_monthly_digest(self) -> None:
         await self.wait_until_ready()
+        self._sync_guild_members()
 
 
 def build_bot() -> ChallengeBot:

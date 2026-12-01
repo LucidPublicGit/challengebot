@@ -116,7 +116,7 @@ def classify(
     """
     d = now_local(now)
     if completions is None:
-        completions = att_svc.total_completions()
+        completions = att_svc.total_completions(present_only=True)
     if year_challenges is None:
         year_challenges = challenge_count(d.year)
 

@@ -110,6 +110,42 @@ def ensure_user(discord_id: str, display_name: str | None = None) -> None:
         )
 
 
+def set_guild_present(discord_id: str, present: bool) -> None:
+    """Hide departed members without deleting their history or account links."""
+    ensure_user(str(discord_id))
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE users SET guild_present=?, updated_at=? WHERE discord_id=?",
+            (int(present), utcnow_iso(), str(discord_id)),
+        )
+
+
+def guild_present(discord_id: str) -> bool:
+    user = get_user(str(discord_id))
+    return user is None or bool(user["guild_present"])
+
+
+def reconcile_guild_members(member_ids: set[str]) -> None:
+    """Apply a complete guild snapshot, including users from legacy attempts."""
+    with db_session() as conn:
+        ids = conn.execute(
+            "SELECT discord_id FROM users UNION SELECT discord_id FROM attempts"
+        ).fetchall()
+        now = utcnow_iso()
+        for row in ids:
+            did = str(row["discord_id"])
+            present = int(did in member_ids)
+            conn.execute(
+                "INSERT OR IGNORE INTO users(discord_id, created_at, updated_at) VALUES(?,?,?)",
+                (did, now, now),
+            )
+            conn.execute(
+                "UPDATE users SET guild_present=?, updated_at=? "
+                "WHERE discord_id=? AND guild_present<>?",
+                (present, now, did, present),
+            )
+
+
 def link_tadoku(discord_id: str, tadoku_user_id: str, tadoku_name: str | None = None) -> None:
     ensure_user(discord_id)
     now = utcnow_iso()
@@ -1811,10 +1847,13 @@ def failure_count(discord_id: str) -> int:
         return sql_int(row["n"] if row else 0)
 
 
-def total_completions() -> int:
+def total_completions(*, present_only: bool = False) -> int:
     with db_session() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS n FROM attempts WHERE status='completed'"
+            "SELECT COUNT(*) AS n FROM attempts a LEFT JOIN users u ON u.discord_id=a.discord_id "
+            "WHERE a.status='completed'" + (
+                " AND COALESCE(u.guild_present, 1)=1" if present_only else ""
+            )
         ).fetchone()
         return int(row["n"] if row else 0)
 
@@ -1851,7 +1890,7 @@ def _scored_board() -> list[dict[str, Any]]:
             "FROM attempts a "
             "JOIN challenge_defs c ON c.id=a.challenge_id "
             "LEFT JOIN users u ON u.discord_id=a.discord_id "
-            "WHERE a.status='completed' GROUP BY a.discord_id"
+            "WHERE a.status='completed' AND COALESCE(u.guild_present, 1)=1 GROUP BY a.discord_id"
         ).fetchall()
     out = []
     for r in rows:
@@ -1898,8 +1937,10 @@ def leaderboard_standing(discord_id: str) -> dict[str, Any]:
     ranked = sum(1 for r in rows if int(r["points"]) > 0)
     points = next(
         (int(r["points"]) for r in rows if str(r["discord_id"]) == did),
-        0,
+        None,
     )
+    if points is None:
+        return {"points": challenge_points(did), "rank": None, "ranked": ranked}
     if points <= 0:
         return {"points": points, "rank": None, "ranked": ranked}
     better = sum(1 for r in rows if int(r["points"]) > points)

@@ -260,6 +260,7 @@ _ATTEMPT_MIGRATIONS = (
     ("challenge_snapshot_json", "ALTER TABLE attempts ADD COLUMN challenge_snapshot_json TEXT"),
 )
 _USER_MIGRATIONS = (
+    ("guild_present", "ALTER TABLE users ADD COLUMN guild_present INTEGER NOT NULL DEFAULT 1"),
     ("tz_offset", "ALTER TABLE users ADD COLUMN tz_offset TEXT"),
 )
 _CHALLENGE_MIGRATIONS = (

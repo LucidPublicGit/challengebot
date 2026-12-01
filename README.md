@@ -20,6 +20,7 @@ For the Mac mini deployment, run Docker Compose from the current checkout with
 ## Features
 
 - Slash commands: list / start / status / confirm / abandon / link / leaderboard
+- Members who leave or delete their Discord account are excluded from leaderboards, profile ranks, monthly summary counts, and automatic posts/reminders. Their history and account links remain stored and become visible again when they rejoin. Membership is reconciled from the configured server’s complete member cache at startup and during lifecycle checks; incomplete or unavailable caches never mark members absent.
 - **Tadoku-required** confirm for measurable goals; **honor** only for `verify: honor` (e.g. full novel)
 - Exclusive Daily slot (positive window up to 24h), concurrent distinct Monthly/Yearly challenges with personal UTC anniversaries; evergreen Specials retain custom windows
 - Versioned catalog editions, safe retirement/history, captured attempt rules and audited scoring adjustments
