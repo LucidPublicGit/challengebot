@@ -10,7 +10,8 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
-from urllib.parse import unquote, urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs
+from urllib.request import url2pathname
 
 import pytest
 
@@ -32,7 +33,7 @@ def _safe_connect(database, *args, **kwargs):
             uri = urlsplit(name)
             if parse_qs(uri.query).get('mode') == ['memory'] or uri.path == ':memory:':
                 return _CONNECT(database, *args, **kwargs)
-            path = Path(unquote(uri.path)).resolve()
+            path = Path(url2pathname(uri.path)).resolve()
         else:
             path = Path(name).resolve()
         if not any(path.is_relative_to(root) for root in _TEMP_ROOTS):
