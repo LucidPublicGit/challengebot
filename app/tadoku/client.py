@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -10,6 +12,36 @@ from app.http_limits import bounded_request
 
 logger = logging.getLogger(__name__)
 DEFAULT_BASE = "https://tadoku.app/api/internal/immersion"
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def validate_api_base(api_base: str) -> str:
+    """Restrict Tadoku API base to HTTPS on tadoku.app (prevents SSRF)."""
+    raw = (api_base or DEFAULT_BASE).strip()
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        raise ValueError("Invalid Tadoku API base URL.") from exc
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or not (host == "tadoku.app" or host.endswith(".tadoku.app"))
+        or parsed.port not in (None, 443)
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Tadoku API base must be an https://tadoku.app URL.")
+    return raw.rstrip("/")
+
+
+def validate_path_id(value: str, label: str = "ID") -> str:
+    """Allow only safe single path-segment identifiers."""
+    cleaned = (value or "").strip()
+    if not _SAFE_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid {label}: use letters, digits, hyphens, or underscores only.")
+    return cleaned
 
 
 class IncompleteLogsError(RuntimeError):
@@ -47,7 +79,8 @@ async def _fetch_logs(
     seen_ids: set[str] = set()
     visited: set[int] = set()
     page = 0
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    base = validate_api_base(api_base or DEFAULT_BASE)
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
         for _ in range(max_pages):
             if page in visited:
                 raise IncompleteLogsError("Tadoku repeated a pagination cursor; evidence is incomplete.")
@@ -55,7 +88,7 @@ async def _fetch_logs(
             params: dict[str, Any] = {"page": page, "page_size": page_size}
             if contest:
                 params["include_deleted"] = "false"
-            r = await bounded_request(client, "GET", f"{(api_base or DEFAULT_BASE).rstrip('/')}/{path}", params=params)
+            r = await bounded_request(client, "GET", f"{base}/{path}", params=params)
             if r.status_code != 200:
                 logger.warning("tadoku logs unavailable: HTTP %s", r.status_code)
                 raise IncompleteLogsError(f"Tadoku returned HTTP {r.status_code}; evidence is incomplete.")
@@ -102,8 +135,9 @@ async def fetch_contest_logs(
     since: datetime | None = None, until: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch a complete contest result or explicitly reject incomplete evidence."""
+    cid = validate_path_id(contest_id, "contest ID")
     return await _fetch_logs(
-        f"contests/{contest_id}/logs", api_base=api_base, page_size=page_size,
+        f"contests/{cid}/logs", api_base=api_base, page_size=page_size,
         max_pages=max_pages, user_id=user_id, since=since, until=until, contest=True,
     )
 
@@ -113,8 +147,9 @@ async def fetch_user_logs(
     max_pages: int = 20, since: datetime | None = None, until: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """User-wide endpoint spans contests/years; no assumed date ordering."""
+    uid = validate_path_id(user_id, "Tadoku user ID")
     return await _fetch_logs(
-        f"users/{user_id}/logs", api_base=api_base, page_size=page_size,
+        f"users/{uid}/logs", api_base=api_base, page_size=page_size,
         max_pages=max_pages, user_id=None, since=since, until=until, contest=False,
     )
 

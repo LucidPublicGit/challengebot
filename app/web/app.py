@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
 import json
+import logging
+import math
 import os
 import re
 import secrets
@@ -10,7 +14,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -24,8 +28,18 @@ from app.db import db_session, get_all_settings, set_settings
 from app.services import attempts as att_svc
 from app.services import progress_status as prog_svc
 from app.services import achievements as ach_svc
+from app.tadoku.client import validate_api_base, validate_path_id
 
+logger = logging.getLogger(__name__)
 security = HTTPBasic(auto_error=False)
+_SCRIPT_HASHES: set[str] = set()
+
+
+def register_inline_script(source: str) -> str:
+    """Register a static inline script for CSP hash allowlisting."""
+    digest = base64.b64encode(hashlib.sha256(source.encode("utf-8")).digest()).decode("ascii")
+    _SCRIPT_HASHES.add(f"'sha256-{digest}'")
+    return f"<script>{source}</script>"
 
 NAV_ITEMS = (
     ("/", "Attempts"),
@@ -254,6 +268,14 @@ pre.evidence{
 
 PAGE_JS = """
 (function(){
+  document.addEventListener('click', function(e){
+    var btn = e.target && e.target.closest ? e.target.closest('[data-confirm]') : null;
+    if (!btn) return;
+    if (!confirm(btn.getAttribute('data-confirm'))) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
   document.addEventListener('submit', function(e){
     var form = e.target;
     if (!form || form.tagName !== 'FORM') return;
@@ -278,6 +300,150 @@ PAGE_JS = """
   });
 })();
 """
+
+PAGE_JS_TAG = register_inline_script(PAGE_JS)
+
+_POLL_TIMER_JS_TAG = register_inline_script("""
+(function(){
+  var el = document.getElementById('poll-timer');
+  if (!el) return;
+  var nextRaw = el.getAttribute('data-next') || '';
+  var abs = document.getElementById('poll-next-abs');
+  var tickS = parseInt(el.getAttribute('data-tick') || '60', 10) || 60;
+  var FLASH = ['reposted','polled','poll_err','saved'];
+  function parseIso(s){
+    if (!s) return null;
+    var t = Date.parse(s);
+    return isNaN(t) ? null : t;
+  }
+  // Drop one-shot flash params so auto-reload does not re-show banners
+  try {
+    var u = new URL(location.href);
+    var dropped = false;
+    FLASH.forEach(function(k){ if (u.searchParams.has(k)) { u.searchParams.delete(k); dropped = true; } });
+    if (dropped) history.replaceState(null, '', u.pathname + (u.search || '') + u.hash);
+  } catch (e) {}
+  var nextMs = parseIso(nextRaw);
+  function fmt(sec){
+    sec = Math.max(0, Math.floor(sec));
+    var m = Math.floor(sec / 60), s = sec % 60;
+    if (m >= 60) {
+      var h = Math.floor(m / 60); m = m % 60;
+      return h + 'h ' + m + 'm ' + s + 's';
+    }
+    return m + 'm ' + (s < 10 ? '0' : '') + s + 's';
+  }
+  function tick(){
+    if (!nextMs) {
+      el.textContent = 'No Tadoku attempts to poll';
+      el.classList.remove('due');
+      if (abs) abs.textContent = '';
+      return;
+    }
+    var left = (nextMs - Date.now()) / 1000;
+    if (abs) abs.textContent = ' · ' + new Date(nextMs).toLocaleString();
+    if (left <= 0) {
+      el.textContent = 'Poll due — next tick ≤' + tickS + 's';
+      el.classList.add('due');
+    } else {
+      el.textContent = 'Next poll in ' + fmt(left);
+      el.classList.remove('due');
+    }
+  }
+  function uiBusy(){
+    if (document.hidden) return true;
+    var a = document.activeElement;
+    if (!a) return false;
+    var t = a.tagName;
+    return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || a.isContentEditable;
+  }
+  var reloadTimer = null;
+  function softReload(){
+    if (uiBusy()) {
+      reloadTimer = setTimeout(softReload, 4000);
+      return;
+    }
+    location.reload();
+  }
+  function scheduleReload(){
+    if (reloadTimer) clearTimeout(reloadTimer);
+    var delay;
+    if (nextMs) {
+      // After next poll eligibility + one bot tick, then refresh stats
+      delay = (nextMs - Date.now()) + (tickS + 3) * 1000;
+      if (delay < 5000) delay = 5000;
+      // Keep page fresh even when next poll is far out
+      if (delay > 60000) delay = 60000;
+    } else {
+      delay = 60000;
+    }
+    reloadTimer = setTimeout(softReload, delay);
+  }
+  tick();
+  setInterval(tick, 1000);
+  scheduleReload();
+  document.addEventListener('visibilitychange', function(){
+    if (!document.hidden) scheduleReload();
+  });
+})();
+""")
+
+_ATTEMPT_FORM_JS_TAG = register_inline_script("""
+(function(){
+  var form = document.getElementById('attempt-form');
+  if (!form) return;
+  form.addEventListener('submit', function(e){
+    var sel = document.getElementById('attempt-status');
+    if (!sel) return;
+    var v = sel.value;
+    if (v === 'void' || v === 'abandoned') {
+      if (!confirm('Mark this attempt as ' + v + '?')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        var btns = form.querySelectorAll('button[type=submit]');
+        for (var i=0;i<btns.length;i++){ btns[i].disabled=false; if(btns[i].dataset._lbl) btns[i].textContent=btns[i].dataset._lbl; }
+      }
+    }
+  });
+})();
+""")
+
+_USER_FORM_JS_TAG = register_inline_script("""
+(function(){
+  var form = document.getElementById('user-form');
+  if (!form) return;
+  form.addEventListener('submit', function(e){
+    if (form.dataset.hadLink !== '1') return;
+    var id = document.getElementById('tadoku_user_id');
+    if (id && !String(id.value||'').trim()) {
+      if (!confirm('Unlink Tadoku for this user?')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        var btns = form.querySelectorAll('button[type=submit]');
+        for (var i=0;i<btns.length;i++){ btns[i].disabled=false; if(btns[i].dataset._lbl) btns[i].textContent=btns[i].dataset._lbl; }
+      }
+    }
+  });
+})();
+""")
+
+_SETTINGS_FORM_JS_TAG = register_inline_script("""
+(function(){
+  var form = document.getElementById('settings-form');
+  if (!form) return;
+  var dirty = false;
+  var flag = document.getElementById('settings-dirty');
+  function mark(){ dirty = true; if (flag) flag.hidden = false; }
+  form.addEventListener('input', mark);
+  form.addEventListener('change', mark);
+  form.addEventListener('submit', function(){ dirty = false; });
+  window.addEventListener('beforeunload', function(e){
+    if (!dirty) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+})();
+""")
 
 
 def _esc(v: object) -> str:
@@ -471,7 +637,7 @@ def _page(
 {sub}
 {body}
 </div>
-<script>{PAGE_JS}</script>
+{PAGE_JS_TAG}
 </body></html>"""
     # title/subtitle may include safe HTML (badges/links); callers must escape user text
     return HTMLResponse(html_doc, status_code=status)
@@ -599,28 +765,36 @@ def create_app(bot=None) -> FastAPI:
 
     @app.middleware("http")
     async def protect_admin(request: Request, call_next):
+        def _apply_headers(resp):
+            resp.headers["Cache-Control"] = "no-store"
+            resp.headers["X-Content-Type-Options"] = "nosniff"
+            resp.headers["X-Frame-Options"] = "DENY"
+            # Same-origin form POSTs need their Origin: browsers may send null under
+            # no-referrer. Keep cross-origin referrers suppressed without breaking CSRF.
+            resp.headers["Referrer-Policy"] = "same-origin"
+            script_src = " ".join(sorted(_SCRIPT_HASHES)) or "'none'"
+            resp.headers["Content-Security-Policy"] = (
+                f"default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
+                f"script-src {script_src}; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+            )
+            return resp
+
         # HTTP Basic is automatically sent by browsers, so all writes need CSRF protection.
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             source = request.headers.get("origin") or request.headers.get("referer", "")
             try:
                 parsed = urlsplit(source)
             except ValueError:
-                return HTMLResponse("Invalid request origin.", status_code=403)
+                return _apply_headers(HTMLResponse("Invalid request origin.", status_code=403))
             if (
                 not source
                 or parsed.scheme != request.url.scheme
                 or parsed.netloc != request.url.netloc
                 or request.headers.get("sec-fetch-site") == "cross-site"
             ):
-                return HTMLResponse("Same-origin requests required.", status_code=403)
+                return _apply_headers(HTMLResponse("Same-origin requests required.", status_code=403))
         response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        # Same-origin form POSTs need their Origin: browsers may send null under
-        # no-referrer. Keep cross-origin referrers suppressed without breaking CSRF.
-        response.headers["Referrer-Policy"] = "same-origin"
-        return response
+        return _apply_headers(response)
     from app.web.announcements import register_announcements
 
     register_announcements(app, _auth)
@@ -862,7 +1036,7 @@ def create_app(bot=None) -> FastAPI:
         <div class="block monitor" style="padding:.55rem .85rem;margin-bottom:.65rem">
           <div class="poll-bar">
             <div class="poll-meta">
-              <div class="poll-timer" id="poll-timer" data-next="{_esc(next_attr)}">—</div>
+              <div class="poll-timer" id="poll-timer" data-next="{_esc(next_attr)}" data-tick="{tick_s}">—</div>
               <div class="muted">
                 Tadoku poll · cadence <b>{_esc(poll_m_s)} min</b>
                 ({_esc(poll_base_s)}×{max(n_targets, 1)} user{'s' if max(n_targets, 1) != 1 else ''}, cap 15)
@@ -917,90 +1091,7 @@ def create_app(bot=None) -> FastAPI:
           {"<table><thead><tr><th>ID</th><th>User</th><th>Challenge</th><th>Content</th><th>Progress</th><th>Status</th><th>When</th><th>Actions</th></tr></thead><tbody>" + "".join(tr) + "</tbody></table>" if tr else empty_body}
         </div>
         {pager}
-        <script>
-        (function(){{
-          var el = document.getElementById('poll-timer');
-          if (!el) return;
-          var nextRaw = el.getAttribute('data-next') || '';
-          var abs = document.getElementById('poll-next-abs');
-          var tickS = {tick_s};
-          var FLASH = ['reposted','polled','poll_err','saved'];
-          function parseIso(s){{
-            if (!s) return null;
-            var t = Date.parse(s);
-            return isNaN(t) ? null : t;
-          }}
-          // Drop one-shot flash params so auto-reload does not re-show banners
-          try {{
-            var u = new URL(location.href);
-            var dropped = false;
-            FLASH.forEach(function(k){{ if (u.searchParams.has(k)) {{ u.searchParams.delete(k); dropped = true; }} }});
-            if (dropped) history.replaceState(null, '', u.pathname + (u.search || '') + u.hash);
-          }} catch (e) {{}}
-          var nextMs = parseIso(nextRaw);
-          function fmt(sec){{
-            sec = Math.max(0, Math.floor(sec));
-            var m = Math.floor(sec / 60), s = sec % 60;
-            if (m >= 60) {{
-              var h = Math.floor(m / 60); m = m % 60;
-              return h + 'h ' + m + 'm ' + s + 's';
-            }}
-            return m + 'm ' + (s < 10 ? '0' : '') + s + 's';
-          }}
-          function tick(){{
-            if (!nextMs) {{
-              el.textContent = 'No Tadoku attempts to poll';
-              el.classList.remove('due');
-              if (abs) abs.textContent = '';
-              return;
-            }}
-            var left = (nextMs - Date.now()) / 1000;
-            if (abs) abs.textContent = ' · ' + new Date(nextMs).toLocaleString();
-            if (left <= 0) {{
-              el.textContent = 'Poll due — next tick ≤' + tickS + 's';
-              el.classList.add('due');
-            }} else {{
-              el.textContent = 'Next poll in ' + fmt(left);
-              el.classList.remove('due');
-            }}
-          }}
-          function uiBusy(){{
-            if (document.hidden) return true;
-            var a = document.activeElement;
-            if (!a) return false;
-            var t = a.tagName;
-            return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || a.isContentEditable;
-          }}
-          var reloadTimer = null;
-          function softReload(){{
-            if (uiBusy()) {{
-              reloadTimer = setTimeout(softReload, 4000);
-              return;
-            }}
-            location.reload();
-          }}
-          function scheduleReload(){{
-            if (reloadTimer) clearTimeout(reloadTimer);
-            var delay;
-            if (nextMs) {{
-              // After next poll eligibility + one bot tick, then refresh stats
-              delay = (nextMs - Date.now()) + (tickS + 3) * 1000;
-              if (delay < 5000) delay = 5000;
-              // Keep page fresh even when next poll is far out
-              if (delay > 60000) delay = 60000;
-            }} else {{
-              delay = 60000;
-            }}
-            reloadTimer = setTimeout(softReload, delay);
-          }}
-          tick();
-          setInterval(tick, 1000);
-          scheduleReload();
-          document.addEventListener('visibilitychange', function(){{
-            if (!document.hidden) scheduleReload();
-          }});
-        }})();
-        </script>
+        {_POLL_TIMER_JS_TAG}
         """
         return _page("Attempts", body, "/")
 
@@ -1027,10 +1118,22 @@ def create_app(bot=None) -> FastAPI:
             )
         try:
             posted = await bot._run_status_updates(force=True)
-        except Exception as exc:  # noqa: BLE001
-            msg = str(exc).replace(" ", "+")[:120]
-            return RedirectResponse(f"{prefix}poll_err={msg}", status_code=303)
-        return RedirectResponse(f"{prefix}polled={int(posted)}", status_code=303)
+        except Exception:  # noqa: BLE001
+            logger.exception("forced Tadoku poll failed")
+            err_qs = _qs(
+                filter=None if filt == "all" else filt,
+                q=(q or "").strip() or None,
+                page=page if page > 1 else None,
+                poll_err="Tadoku poll failed. Check server logs.",
+            )
+            return RedirectResponse(f"/?{err_qs}", status_code=303)
+        ok_qs = _qs(
+            filter=None if filt == "all" else filt,
+            q=(q or "").strip() or None,
+            page=page if page > 1 else None,
+            polled=int(posted),
+        )
+        return RedirectResponse(f"/?{ok_qs}", status_code=303)
 
     @app.get("/attempts/{attempt_id}", response_class=HTMLResponse)
     def attempt_edit(
@@ -1164,25 +1267,7 @@ def create_app(bot=None) -> FastAPI:
             <pre class="evidence mono">{_esc(evidence) if evidence else '—'}</pre>
           </div>
         </details>
-        <script>
-        (function(){{
-          var form = document.getElementById('attempt-form');
-          if (!form) return;
-          form.addEventListener('submit', function(e){{
-            var sel = document.getElementById('attempt-status');
-            if (!sel) return;
-            var v = sel.value;
-            if (v === 'void' || v === 'abandoned') {{
-              if (!confirm('Mark this attempt as ' + v + '?')) {{
-                e.preventDefault();
-                e.stopImmediatePropagation();
-                var btns = form.querySelectorAll('button[type=submit]');
-                for (var i=0;i<btns.length;i++){{ btns[i].disabled=false; if(btns[i].dataset._lbl) btns[i].textContent=btns[i].dataset._lbl; }}
-              }}
-            }}
-          }});
-        }})();
-        </script>
+        {_ATTEMPT_FORM_JS_TAG}
         """
         return _page(title_html, body, "/", subtitle=subtitle)
 
@@ -1705,24 +1790,7 @@ def create_app(bot=None) -> FastAPI:
           <div style="padding:.65rem .85rem .2rem"><h2>Recent attempts</h2></div>
           {"<table><thead><tr><th>ID</th><th>Challenge</th><th>Content</th><th>Status</th><th>When</th><th></th></tr></thead><tbody>" + "".join(tr) + "</tbody></table>" if tr else '<div class="empty">No attempts yet.</div>'}
         </div>
-        <script>
-        (function(){{
-          var form = document.getElementById('user-form');
-          if (!form) return;
-          form.addEventListener('submit', function(e){{
-            if (form.dataset.hadLink !== '1') return;
-            var id = document.getElementById('tadoku_user_id');
-            if (id && !String(id.value||'').trim()) {{
-              if (!confirm('Unlink Tadoku for this user?')) {{
-                e.preventDefault();
-                e.stopImmediatePropagation();
-                var btns = form.querySelectorAll('button[type=submit]');
-                for (var i=0;i<btns.length;i++){{ btns[i].disabled=false; if(btns[i].dataset._lbl) btns[i].textContent=btns[i].dataset._lbl; }}
-              }}
-            }}
-          }});
-        }})();
-        </script>
+        {_USER_FORM_JS_TAG}
         """
         return _page(title_html, body, "/users", subtitle=subtitle)
 
@@ -1739,7 +1807,11 @@ def create_app(bot=None) -> FastAPI:
         att_svc.ensure_user(discord_id, display_name or None)
         cleared = not (tadoku_user_id or "").strip()
         if tadoku_user_id.strip():
-            att_svc.link_tadoku(discord_id, tadoku_user_id, tadoku_name or None)
+            try:
+                clean_tid = validate_path_id(tadoku_user_id, "Tadoku user ID")
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            att_svc.link_tadoku(discord_id, clean_tid, tadoku_name or None)
         else:
             with db_session() as conn:
                 conn.execute(
@@ -1750,7 +1822,7 @@ def create_app(bot=None) -> FastAPI:
         qs = "saved=1"
         if had and cleared:
             qs += "&unlinked=1"
-        return RedirectResponse(f"/users/{discord_id}?{qs}", status_code=303)
+        return RedirectResponse(f"/users/{quote(discord_id, safe='')}?{qs}", status_code=303)
 
     @app.get("/settings", response_class=HTMLResponse)
     def settings_page(saved: str = "", _: None = Depends(_auth)):
@@ -1956,23 +2028,7 @@ def create_app(bot=None) -> FastAPI:
           </div>
         </form>
         {section("Server backup", backup_body, open_=True)}
-        <script>
-        (function(){{
-          var form = document.getElementById('settings-form');
-          if (!form) return;
-          var dirty = false;
-          var flag = document.getElementById('settings-dirty');
-          function mark(){{ dirty = true; if (flag) flag.hidden = false; }}
-          form.addEventListener('input', mark);
-          form.addEventListener('change', mark);
-          form.addEventListener('submit', function(){{ dirty = false; }});
-          window.addEventListener('beforeunload', function(e){{
-            if (!dirty) return;
-            e.preventDefault();
-            e.returnValue = '';
-          }});
-        }})();
-        </script>
+        {_SETTINGS_FORM_JS_TAG}
         """
         return _page("Settings", body, "/settings")
 
@@ -2023,6 +2079,43 @@ def create_app(bot=None) -> FastAPI:
         except json.JSONDecodeError as exc:
             raise HTTPException(400, f"Invalid reward_roles_json: {exc}") from exc
 
+        clean_api_base = tadoku_api_base.strip()
+        if clean_api_base:
+            try:
+                clean_api_base = validate_api_base(clean_api_base)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        clean_contest_id = tadoku_contest_id.strip()
+        if clean_contest_id:
+            try:
+                clean_contest_id = validate_path_id(clean_contest_id, "Tadoku contest ID")
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+
+        def _req_float(raw: str, label: str, *, lo: float = 0.0, strict_lo: bool = True, hi: float | None = None) -> str:
+            text = (raw or "").strip()
+            try:
+                val = float(text)
+                if not math.isfinite(val):
+                    raise ValueError
+                if strict_lo and val <= lo:
+                    raise ValueError
+                if not strict_lo and val < lo:
+                    raise ValueError
+                if hi is not None and val >= hi:
+                    raise ValueError
+            except ValueError as exc:
+                raise HTTPException(400, f"Invalid {label}: enter a valid number.") from exc
+            return text
+
+        clean_pages_per_volume = _req_float(pages_per_volume, "pages_per_volume")
+        clean_episode_minutes = _req_float(episode_minutes, "episode_minutes")
+        clean_long_window_days = _req_float(status_long_window_days, "status_long_window_days")
+        clean_poll_minutes = _req_float(status_poll_minutes, "status_poll_minutes")
+        clean_min_interval = _req_float(status_min_interval_minutes, "status_min_interval_minutes", strict_lo=False)
+        clean_final_hour_minutes = _req_float(status_final_hour_minutes, "status_final_hour_minutes", strict_lo=False)
+        clean_digest_hour = _req_float(monthly_digest_hour, "monthly_digest_hour", lo=0.0, strict_lo=False, hi=24.0)
+
         def b(v: str) -> str:
             return "true" if str(v).strip().lower() in ("1", "true", "yes", "on") else "false"
 
@@ -2030,16 +2123,16 @@ def create_app(bot=None) -> FastAPI:
             set_settings(
                 conn,
                 {
-                    "tadoku_contest_id": tadoku_contest_id.strip(),
-                    "tadoku_api_base": tadoku_api_base.strip(),
+                    "tadoku_contest_id": clean_contest_id,
+                    "tadoku_api_base": clean_api_base,
                     "announce_channel_id": announce_channel_id.strip(),
                     "announce_secondary_channel_id": announce_secondary_channel_id.strip(),
                     "guild_id": guild_id.strip(),
                     "admin_role_ids": admin_role_ids.strip(),
                     "allow_reattempt": b(allow_reattempt),
                     "allow_honor_override": b(allow_honor_override),
-                    "pages_per_volume": pages_per_volume.strip(),
-                    "episode_minutes": episode_minutes.strip(),
+                    "pages_per_volume": clean_pages_per_volume,
+                    "episode_minutes": clean_episode_minutes,
                     "reward_roles_json": reward_roles_json.strip() or "{}",
                     "status_updates_enabled": b(status_updates_enabled),
                     "status_auto_complete": b(status_auto_complete),
@@ -2048,12 +2141,12 @@ def create_app(bot=None) -> FastAPI:
                     "status_time_fracs_long": status_time_fracs_long.strip(),
                     "status_time_fracs_short": status_time_fracs_short.strip(),
                     "status_goal_fracs": status_goal_fracs.strip(),
-                    "status_long_window_days": status_long_window_days.strip(),
-                    "status_poll_minutes": status_poll_minutes.strip(),
-                    "status_min_interval_minutes": status_min_interval_minutes.strip(),
+                    "status_long_window_days": clean_long_window_days,
+                    "status_poll_minutes": clean_poll_minutes,
+                    "status_min_interval_minutes": clean_min_interval,
                     "status_final_hour_public": b(status_final_hour_public),
                     "status_final_hour_dm": b(status_final_hour_dm),
-                    "status_final_hour_minutes": status_final_hour_minutes.strip(),
+                    "status_final_hour_minutes": clean_final_hour_minutes,
                     "announce_start": b(announce_start),
                     "announce_scheduled": b(announce_scheduled),
                     "announce_status": b(announce_status),
@@ -2066,7 +2159,7 @@ def create_app(bot=None) -> FastAPI:
                     "announce_shame": b(announce_shame),
                     "highlight_kinds": highlight_kinds.strip(),
                     "monthly_digest_enabled": b(monthly_digest_enabled),
-                    "monthly_digest_hour": monthly_digest_hour.strip(),
+                    "monthly_digest_hour": clean_digest_hour,
                     "monthly_digest_tz": monthly_digest_tz.strip(),
                 },
             )

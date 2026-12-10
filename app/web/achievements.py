@@ -174,7 +174,7 @@ def register_achievements(app, auth) -> None:
           </form>
           <form method="post" action="/achievements/{_esc(aid)}/remove">
             {token_field()}
-            <button class="danger" type="submit" onclick="return confirm('Remove this achievement from cards and lists? Unlock history will be kept.')">Remove achievement</button>
+            <button class="danger" type="submit" data-confirm="Remove this achievement from cards and lists? Unlock history will be kept.">Remove achievement</button>
           </form>
         </div>
         """

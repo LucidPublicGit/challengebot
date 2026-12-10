@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -270,14 +271,23 @@ def _db_bool(db_map: dict[str, str], key: str, default: bool) -> bool:
     return as_bool(db_map[key], default)
 
 
-def _db_float(db_map: dict[str, str], key: str, default: float) -> float:
+def _db_float(
+    db_map: dict[str, str],
+    key: str,
+    default: float,
+    *,
+    positive: bool = False,
+) -> float:
     raw = db_map.get(key)
     if raw is None or str(raw).strip() == "":
         return default
     try:
-        return float(raw)
+        val = float(raw)
     except ValueError:
         return default
+    if not math.isfinite(val) or (positive and val <= 0):
+        return default
+    return val
 
 
 def _db_str(db_map: dict[str, str], key: str, default: str) -> str:
@@ -352,10 +362,12 @@ def merge_runtime(settings: Settings, db_map: dict[str, str]) -> dict[str, Any]:
     out["allow_honor_override"] = _db_bool(
         db_map, "allow_honor_override", out["allow_honor_override"]
     )
-    if db_map.get("pages_per_volume"):
-        out["pages_per_volume"] = float(db_map["pages_per_volume"])
-    if db_map.get("episode_minutes"):
-        out["episode_minutes"] = float(db_map["episode_minutes"])
+    out["pages_per_volume"] = _db_float(
+        db_map, "pages_per_volume", float(out["pages_per_volume"]), positive=True
+    )
+    out["episode_minutes"] = _db_float(
+        db_map, "episode_minutes", float(out["episode_minutes"]), positive=True
+    )
     if db_map.get("reward_roles_json"):
         try:
             data = json.loads(db_map["reward_roles_json"])

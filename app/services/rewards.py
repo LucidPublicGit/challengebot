@@ -95,6 +95,12 @@ async def _resolve_text_channel(
             return None
     if not isinstance(channel, discord.TextChannel):
         return None
+    configured_gid = (get_settings().discord_guild_id or _runtime().get("guild_id") or "").strip()
+    if configured_gid and str(getattr(channel.guild, "id", "")) != configured_gid:
+        logger.warning(
+            "rejecting channel %s outside configured guild %s", cid, configured_gid
+        )
+        return None
     return channel
 
 

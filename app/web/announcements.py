@@ -16,12 +16,41 @@ from app.catalog_changes import change_draft, list_changes, mark_announced
 from app.catalog_announcements import IMAGE_DIR, announcement_text, text_chunks
 from app.config import get_settings, merge_runtime
 from app.db import db_session, get_all_settings
-from app.web.app import _esc, _flash_html, _page
+from app.web.app import _esc, _flash_html, _page, register_inline_script
 from app.services.rewards import resolve_announce_channel
 
 logger = logging.getLogger(__name__)
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 PHYSICAL_IMAGE = IMAGE_DIR / "physical-option-6.png"
+_ANNOUNCEMENT_PREVIEW_JS_TAG = register_inline_script("""
+(() => {
+  const form = document.getElementById('announcement-form');
+  const title = document.getElementById('announcement-title');
+  const message = document.getElementById('announcement-message');
+  const image = document.getElementById('announcement-image');
+  const upload = document.getElementById('announcement-upload');
+  const preview = document.getElementById('preview-image');
+  let objectURL = null;
+  function refresh() {
+    document.getElementById('preview-title').textContent = title.value;
+    document.getElementById('preview-message').textContent = message.value;
+    document.getElementById('upload-field').hidden = image.value !== 'upload';
+    upload.disabled = image.value !== 'upload';
+    upload.required = image.value === 'upload';
+    if (objectURL) { URL.revokeObjectURL(objectURL); objectURL = null; }
+    let src = '';
+    if (image.value === 'physical') src = '/announcements/physical-image';
+    if (image.value === 'upload' && upload.files.length) {
+      objectURL = URL.createObjectURL(upload.files[0]); src = objectURL;
+    }
+    preview.hidden = !src;
+    if (src) preview.src = src; else preview.removeAttribute('src');
+  }
+  form.addEventListener('input', refresh);
+  form.addEventListener('change', refresh);
+  refresh();
+})();
+""")
 
 
 def register_announcements(app, auth) -> None:
@@ -131,35 +160,7 @@ def register_announcements(app, auth) -> None:
               long messages are split into multiple posts.</p>
           </section>
         </div>
-        <script>
-        (() => {{
-          const form = document.getElementById('announcement-form');
-          const title = document.getElementById('announcement-title');
-          const message = document.getElementById('announcement-message');
-          const image = document.getElementById('announcement-image');
-          const upload = document.getElementById('announcement-upload');
-          const preview = document.getElementById('preview-image');
-          let objectURL = null;
-          function refresh() {{
-            document.getElementById('preview-title').textContent = title.value;
-            document.getElementById('preview-message').textContent = message.value;
-            document.getElementById('upload-field').hidden = image.value !== 'upload';
-            upload.disabled = image.value !== 'upload';
-            upload.required = image.value === 'upload';
-            if (objectURL) {{ URL.revokeObjectURL(objectURL); objectURL = null; }}
-            let src = '';
-            if (image.value === 'physical') src = '/announcements/physical-image';
-            if (image.value === 'upload' && upload.files.length) {{
-              objectURL = URL.createObjectURL(upload.files[0]); src = objectURL;
-            }}
-            preview.hidden = !src;
-            if (src) preview.src = src; else preview.removeAttribute('src');
-          }}
-          form.addEventListener('input', refresh);
-          form.addEventListener('change', refresh);
-          refresh();
-        }})();
-        </script>
+        {_ANNOUNCEMENT_PREVIEW_JS_TAG}
         """
         response = _page(
             "Announcements", body, "/announcements", status=status,

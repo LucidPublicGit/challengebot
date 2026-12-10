@@ -276,9 +276,9 @@ async def _steam_url(client: httpx.AsyncClient, title: str) -> Optional[str]:
         if not results:
             return None
         appid = results[0].get("appid")
-        if not appid:
+        if not appid or not str(appid).isdigit():
             return None
-        base = f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}"
+        base = f"https://cdn.cloudflare.steamstatic.com/steam/apps/{int(appid)}"
         for filename in ("library_600x900.jpg", "header.jpg"):
             candidate = f"{base}/{filename}"
             head = await client.head(candidate)

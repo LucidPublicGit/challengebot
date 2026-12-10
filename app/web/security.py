@@ -1,5 +1,8 @@
 """Authenticate and bound admin bodies before Starlette's form parser runs."""
+from collections import deque
 from tempfile import SpooledTemporaryFile
+import threading
+import time
 
 from fastapi import HTTPException
 from starlette.requests import Request
@@ -13,13 +16,66 @@ BODY_LIMITS = {
     "/achievements/catalog/import": 512 * 1024 + FORM_LIMIT,
     "/announcements": 10 * 1024 * 1024 + FORM_LIMIT,
 }
+AUTH_RATE_WINDOW = 300.0
+AUTH_RATE_MAX_FAILURES = 20
+_AUTH_RATE_MAX_KEYS = 1024
 
 
 class AdminRequestGuard:
-    def __init__(self, app, authenticate, security):
+    def __init__(
+        self,
+        app,
+        authenticate,
+        security,
+        *,
+        max_auth_failures: int = AUTH_RATE_MAX_FAILURES,
+        auth_window_seconds: float = AUTH_RATE_WINDOW,
+    ):
         self.app = app
         self.authenticate = authenticate
         self.security = security
+        self.max_auth_failures = max_auth_failures
+        self.auth_window_seconds = auth_window_seconds
+        self._auth_failures: dict[str, deque[float]] = {}
+        self._auth_lock = threading.Lock()
+
+    def _client_key(self, scope) -> str:
+        client = scope.get("client")
+        if client and client[0]:
+            return str(client[0])
+        return "unknown"
+
+    def _retry_after(self, key: str, now: float) -> int:
+        cutoff = now - self.auth_window_seconds
+        with self._auth_lock:
+            bucket = self._auth_failures.get(key)
+            if not bucket:
+                return 0
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if not bucket:
+                del self._auth_failures[key]
+                return 0
+            if len(bucket) >= self.max_auth_failures:
+                return max(1, int(self.auth_window_seconds - (now - bucket[0])) + 1)
+            return 0
+
+    def _record_auth_failure(self, key: str, now: float) -> None:
+        cutoff = now - self.auth_window_seconds
+        with self._auth_lock:
+            bucket = self._auth_failures.get(key)
+            if bucket is None:
+                if len(self._auth_failures) >= _AUTH_RATE_MAX_KEYS:
+                    self._auth_failures.pop(next(iter(self._auth_failures)))
+                bucket = deque()
+                self._auth_failures[key] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            bucket.append(now)
+
+    def _clear_auth_failures(self, key: str) -> None:
+        with self._auth_lock:
+            self._auth_failures.pop(key, None)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope["path"] in {
@@ -28,6 +84,8 @@ class AdminRequestGuard:
             await self.app(scope, receive, send)
             return
         request = Request(scope)
+        client_key = self._client_key(scope)
+        has_auth_header = bool(request.headers.get("authorization"))
         try:
             # Disabled-admin status takes precedence even over malformed Basic auth.
             try:
@@ -35,8 +93,21 @@ class AdminRequestGuard:
             except HTTPException as exc:
                 if exc.status_code != 401:
                     raise
+            if has_auth_header:
+                retry_after = self._retry_after(client_key, time.monotonic())
+                if retry_after > 0:
+                    await PlainTextResponse(
+                        "Too many failed authentication attempts. Try again later.",
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                    )(scope, receive, send)
+                    return
             self.authenticate(await self.security(request))
+            if has_auth_header:
+                self._clear_auth_failures(client_key)
         except HTTPException as exc:
+            if exc.status_code == 401 and has_auth_header:
+                self._record_auth_failure(client_key, time.monotonic())
             await PlainTextResponse(str(exc.detail), status_code=exc.status_code,
                                     headers=exc.headers)(scope, receive, send)
             return
