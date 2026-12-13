@@ -222,6 +222,15 @@ def list_definitions(*, include_removed: bool = False) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def earned_counts() -> dict[str, int]:
+    """Number of distinct members who have earned each achievement ID."""
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT achievement_id, COUNT(*) AS n FROM user_achievements GROUP BY achievement_id"
+        ).fetchall()
+    return {str(row["achievement_id"]): int(row["n"] or 0) for row in rows}
+
+
 def dump_text(items: list[dict] | None = None) -> str:
     items = items if items is not None else list_definitions()
     blocks = [

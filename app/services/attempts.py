@@ -404,6 +404,14 @@ def _attempts_where(
     return where, args
 
 
+_ATTEMPT_SORT_SQL = {
+    "newest": "a.id DESC",
+    "deadline": "CASE WHEN a.ends_at IS NULL THEN 1 ELSE 0 END, a.ends_at ASC, a.id DESC",
+    "status": "a.status ASC, a.id DESC",
+    "user": "LOWER(COALESCE(u.display_name, a.discord_id)) ASC, a.id DESC",
+}
+
+
 def list_attempts(
     discord_id: str | None = None,
     status: str | None = None,
@@ -412,6 +420,7 @@ def list_attempts(
     offset: int | None = None,
     q: str | None = None,
     challenge_id: str | None = None,
+    sort: str | None = None,
 ) -> list[dict]:
     where, args = _attempts_where(
         discord_id=discord_id,
@@ -420,13 +429,14 @@ def list_attempts(
         q=q,
         challenge_id=challenge_id,
     )
+    order_by = _ATTEMPT_SORT_SQL.get((sort or "").strip().lower(), "a.id DESC")
     sql = (
         "SELECT a.*, c.title, c.tier, c.number, c.verify, c.goal_kind, c.goal_amount, "
         "c.category, u.display_name, u.tadoku_user_id "
         "FROM attempts a "
         "JOIN challenge_defs c ON c.id = a.challenge_id "
         "LEFT JOIN users u ON u.discord_id = a.discord_id"
-        f"{where} ORDER BY a.id DESC"
+        f"{where} ORDER BY {order_by}"
     )
     q_args = list(args)
     if limit is not None:
@@ -466,29 +476,110 @@ def count_attempts(
         return int(row["n"] if row else 0)
 
 
-def list_users(*, q: str | None = None, limit: int | None = 500) -> list[dict]:
-    """Users with optional search + active attempt count."""
-    sql = (
-        "SELECT u.*, "
-        "(SELECT COUNT(*) FROM attempts a WHERE a.discord_id = u.discord_id "
-        " AND a.status IN ('active','scheduled')) AS active_n "
-        "FROM users u WHERE 1=1"
-    )
+def _users_where(*, q: str | None = None, filt: str | None = None) -> tuple[str, list[Any]]:
+    clauses: list[str] = ["1=1"]
     args: list[Any] = []
     needle = (q or "").strip()[:_Q_MAX]
     if needle:
         like = f"%{needle}%"
-        sql += (
-            " AND (u.discord_id LIKE ? OR IFNULL(u.display_name,'') LIKE ?"
+        clauses.append(
+            "(u.discord_id LIKE ? OR IFNULL(u.display_name,'') LIKE ?"
             " OR IFNULL(u.tadoku_user_id,'') LIKE ? OR IFNULL(u.tadoku_name,'') LIKE ?)"
         )
         args.extend([like] * 4)
-    sql += " ORDER BY u.updated_at DESC"
+    mode = (filt or "").strip().lower()
+    if mode == "linked":
+        clauses.append("IFNULL(TRIM(u.tadoku_user_id),'') != ''")
+    elif mode == "unlinked":
+        clauses.append("IFNULL(TRIM(u.tadoku_user_id),'') = ''")
+    elif mode == "active":
+        clauses.append(
+            "EXISTS (SELECT 1 FROM attempts a WHERE a.discord_id = u.discord_id "
+            "AND a.status IN ('active','scheduled'))"
+        )
+    return " WHERE " + " AND ".join(clauses), args
+
+
+def count_users(*, q: str | None = None, filt: str | None = None) -> int:
+    where, args = _users_where(q=q, filt=filt)
+    with db_session() as conn:
+        row = conn.execute(f"SELECT COUNT(*) AS n FROM users u{where}", args).fetchone()
+        return int(row["n"] if row else 0)
+
+
+def user_filter_counts() -> dict[str, int]:
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN IFNULL(TRIM(u.tadoku_user_id),'') != '' THEN 1 ELSE 0 END) AS linked, "
+            "SUM(CASE WHEN IFNULL(TRIM(u.tadoku_user_id),'') = '' THEN 1 ELSE 0 END) AS unlinked, "
+            "SUM(CASE WHEN EXISTS (SELECT 1 FROM attempts a WHERE a.discord_id = u.discord_id "
+            "  AND a.status IN ('active','scheduled')) THEN 1 ELSE 0 END) AS active "
+            "FROM users u"
+        ).fetchone()
+    if not row:
+        return {"total": 0, "linked": 0, "unlinked": 0, "active": 0}
+    return {
+        "total": int(row["total"] or 0),
+        "linked": int(row["linked"] or 0),
+        "unlinked": int(row["unlinked"] or 0),
+        "active": int(row["active"] or 0),
+    }
+
+
+_USER_SORT_SQL = {
+    "recent": "u.updated_at DESC",
+    "active": "active_n DESC, completed_n DESC, u.updated_at DESC",
+    "completed": "completed_n DESC, active_n DESC, u.updated_at DESC",
+    "name": "LOWER(COALESCE(NULLIF(u.display_name, ''), u.discord_id)) ASC",
+}
+
+
+def list_users(
+    *,
+    q: str | None = None,
+    filt: str | None = None,
+    limit: int | None = 500,
+    offset: int = 0,
+    sort: str | None = None,
+) -> list[dict]:
+    """Users with optional search, filter, sort, pagination, and active/completed counts."""
+    where, args = _users_where(q=q, filt=filt)
+    order_by = _USER_SORT_SQL.get((sort or "").strip().lower(), "u.updated_at DESC")
+    sql = (
+        "SELECT u.*, "
+        "(SELECT COUNT(*) FROM attempts a WHERE a.discord_id = u.discord_id "
+        " AND a.status IN ('active','scheduled')) AS active_n, "
+        "(SELECT COUNT(*) FROM attempts a WHERE a.discord_id = u.discord_id "
+        " AND a.status = 'completed') AS completed_n "
+        f"FROM users u{where} ORDER BY {order_by}"
+    )
     if limit is not None:
-        sql += " LIMIT ?"
+        sql += " LIMIT ? OFFSET ?"
         args.append(sql_int(limit, lo=1, hi=_LIST_LIMIT_MAX))
+        args.append(sql_int(offset, lo=0, hi=1_000_000))
     with db_session() as conn:
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+
+def challenge_attempt_summary_map() -> dict[str, dict[str, int]]:
+    """Batch active/completed/total attempt counts keyed by challenge_id."""
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT challenge_id, "
+            "SUM(CASE WHEN status IN ('active','scheduled') THEN 1 ELSE 0 END) AS active_n, "
+            "SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_n, "
+            "COUNT(*) AS total_n "
+            "FROM attempts GROUP BY challenge_id"
+        ).fetchall()
+    return {
+        r["challenge_id"]: {
+            "active": int(r["active_n"] or 0),
+            "completed": int(r["completed_n"] or 0),
+            "total": int(r["total_n"] or 0),
+        }
+        for r in rows
+    }
 
 
 def attempt_status_counts_for_challenge(challenge_id: str) -> dict[str, int]:

@@ -8,6 +8,34 @@ from fastapi import HTTPException
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
+from app.web.ui import _esc, _page
+
+
+def _guard_error(request: Request, detail: str, status_code: int, headers: dict | None = None):
+    hdrs = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "same-origin",
+        **(headers or {}),
+    }
+    accept = request.headers.get("accept", "")
+    if "text/html" in accept.lower():
+        titles = {
+            400: "Bad request",
+            401: "Unauthorized",
+            413: "Request too large",
+            429: "Too many attempts",
+            503: "Admin unavailable",
+        }
+        title = titles.get(status_code, f"Error {status_code}")
+        body = f'<div class="card empty"><p class="err" role="alert">{_esc(detail)}</p></div>'
+        resp = _page(title, body, request.url.path, show_nav=False, status=status_code)
+        for k, v in hdrs.items():
+            resp.headers[k] = v
+        return resp
+    return PlainTextResponse(detail, status_code=status_code, headers=hdrs)
+
 
 # File allowance plus multipart fields/headers. Other forms get a smaller budget.
 FORM_LIMIT = 256 * 1024
@@ -79,7 +107,7 @@ class AdminRequestGuard:
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope["path"] in {
-            "/health", "/docs", "/redoc", "/openapi.json"
+            "/health", "/favicon.svg", "/docs", "/redoc", "/openapi.json"
         }:
             await self.app(scope, receive, send)
             return
@@ -96,9 +124,10 @@ class AdminRequestGuard:
             if has_auth_header:
                 retry_after = self._retry_after(client_key, time.monotonic())
                 if retry_after > 0:
-                    await PlainTextResponse(
+                    await _guard_error(
+                        request,
                         "Too many failed authentication attempts. Try again later.",
-                        status_code=429,
+                        429,
                         headers={"Retry-After": str(retry_after)},
                     )(scope, receive, send)
                     return
@@ -108,8 +137,12 @@ class AdminRequestGuard:
         except HTTPException as exc:
             if exc.status_code == 401 and has_auth_header:
                 self._record_auth_failure(client_key, time.monotonic())
-            await PlainTextResponse(str(exc.detail), status_code=exc.status_code,
-                                    headers=exc.headers)(scope, receive, send)
+            await _guard_error(
+                request,
+                str(exc.detail),
+                exc.status_code,
+                headers=dict(exc.headers or {}),
+            )(scope, receive, send)
             return
         path = scope["path"].rstrip("/")
         limit = BODY_LIMITS.get(path, FORM_LIMIT)
@@ -122,10 +155,10 @@ class AdminRequestGuard:
                 if length < 0:
                     raise ValueError
             except ValueError:
-                await PlainTextResponse("Invalid Content-Length", 400)(scope, receive, send)
+                await _guard_error(request, "Invalid Content-Length", 400)(scope, receive, send)
                 return
             if length > limit:
-                await PlainTextResponse("Request body too large", 413)(scope, receive, send)
+                await _guard_error(request, "Request body too large", 413)(scope, receive, send)
                 return
         # Buffer only within the bounded budget, before dispatch. This also avoids
         # multipart parser error handling turning a streaming-limit failure into 400.
@@ -138,7 +171,7 @@ class AdminRequestGuard:
                 chunk = message.get("body", b"")
                 total += len(chunk)
                 if total > limit:
-                    await PlainTextResponse("Request body too large", 413)(scope, receive, send)
+                    await _guard_error(request, "Request body too large", 413)(scope, receive, send)
                     return
                 body.write(chunk)
                 if not message.get("more_body", False):
